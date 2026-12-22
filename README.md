@@ -43,7 +43,7 @@ For each comment, Claude gets the page address, a selector, the element's text a
 No build step. After editing, click the reload arrow on `chrome://extensions`, then reload the page.
 
 - `node --test test/core.test.js` tests the logic.
-- `node test/run.js [screenshot folder]` runs the real extension in a hidden browser with a throwaway profile. Set `PART=1` or `PART=2` to run half of it. Recent Chrome versions ignore the switch it uses to load the extension, so point `BROWSER_PATH` at Edge or Chromium if it says the extension did not load.
+- `node test/run.js [screenshot folder]` runs the real extension in a hidden browser with a throwaway profile. Set `PART=1` or `PART=2` to run half of it. It uses Chrome if installed, otherwise Edge. Set `BROWSER_PATH` to pick another browser.
 
 ## License
 

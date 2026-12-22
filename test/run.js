@@ -10,6 +10,7 @@ const assert = require("node:assert/strict");
 const BROWSER = [
   process.env.BROWSER_PATH,
   "C:/Program Files/Google/Chrome/Application/chrome.exe",
+  "C:/Program Files (x86)/Google/Chrome/Application/chrome.exe",
   "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
 ].find((p) => p && fs.existsSync(p));
@@ -40,13 +41,16 @@ async function main(part) {
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const base = `http://127.0.0.1:${server.address().port}`;
 
-  // A port, not a pipe: on Windows, Edge hands over to a second process and drops the pipe.
+  // Edge takes the extension as a switch. Chrome ignores that and only accepts it over a
+  // debugging pipe, which Edge on Windows drops. Everything else goes over a port.
+  const isChrome = /chrome/i.test(path.basename(BROWSER));
   const profile = path.join(tmp, "profile");
-  spawn(
+  const browser = spawn(
     BROWSER,
     ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, `--load-extension=${ext}`,
-      "--disable-features=DisableLoadExtensionCommandLineSwitch", "--no-first-run", "--no-default-browser-check", "--window-size=1200,800", "about:blank"],
-    { stdio: "ignore", windowsHide: true }
+      "--disable-features=DisableLoadExtensionCommandLineSwitch", "--no-first-run", "--no-default-browser-check", "--window-size=1200,800",
+      ...(isChrome ? ["--remote-debugging-pipe", "--enable-unsafe-extension-debugging"] : []), "about:blank"],
+    { stdio: isChrome ? ["ignore", "ignore", "ignore", "pipe", "pipe"] : "ignore", windowsHide: true }
   );
   let port, wsPath;
   for (let i = 0; i < 60 && !wsPath; i++) {
@@ -56,6 +60,16 @@ async function main(part) {
     } catch {}
   }
   assert.ok(wsPath, "The browser did not start");
+  if (isChrome) {
+    for (const pipe of browser.stdio.slice(3)) pipe.on("error", () => {});
+    const answer = await new Promise((ok) => {
+      let text = "";
+      browser.stdio[4].on("data", (d) => (text += d).includes("\0") && ok(text));
+      browser.stdio[3].write(JSON.stringify({ id: 1, method: "Extensions.loadUnpacked", params: { path: ext } }) + "\0");
+      setTimeout(ok, 15000, "no answer").unref();
+    });
+    assert.ok(answer.includes('"result"'), `Chrome did not load the extension: ${answer}`);
+  }
   const socket = new WebSocket(`ws://127.0.0.1:${port}${wsPath}`);
   await new Promise((ok, bad) => Object.assign(socket, { onopen: ok, onerror: () => bad(new Error("Could not connect to the browser")) }));
 
