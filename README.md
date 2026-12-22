@@ -6,10 +6,11 @@ Nothing is sent anywhere. Comments stay in your browser, and the only output is 
 
 ## Install
 
-1. Open `chrome://extensions` (in Edge, `edge://extensions`).
-2. Turn on **Developer mode**.
-3. Click **Load unpacked** and pick this folder.
-4. Pin UI Tagger to the toolbar.
+1. On GitHub, click **Code**, then **Download ZIP**, and unzip it somewhere it can stay. The browser runs the extension from that folder.
+2. Open `chrome://extensions` (in Edge, `edge://extensions`).
+3. Turn on **Developer mode**.
+4. Click **Load unpacked** and pick the folder that has `manifest.json` in it.
+5. Pin UI Tagger to the toolbar.
 
 To comment on local `.html` files, open the extension's **Details** and turn on **Allow access to file URLs**.
 
