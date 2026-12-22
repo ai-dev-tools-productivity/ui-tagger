@@ -1,0 +1,24 @@
+# Pushing a tag such as v1.1.0 creates the GitHub release: notes from CHANGELOG.md, with a .zip to install from.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          file="ui-tagger-$version.zip"
+          [ "$(jq -r .version manifest.json)" = "$version" ] || { echo "manifest.json is not at $version"; exit 1; }
+          awk -v v="$version" '/^## /{on = ($2 == v); next} on' CHANGELOG.md > notes.md
+          grep -q '[^[:space:]]' notes.md || { echo "CHANGELOG.md has no notes for $version"; exit 1; }
+          git archive --prefix=ui-tagger/ -o "$file" HEAD manifest.json background.js core.js content.js icons/*.png README.md LICENSE CHANGELOG.md
+          gh release create "$GITHUB_REF_NAME" "$file" --verify-tag --title "UI Tagger $version" --notes-file notes.md

@@ -6,7 +6,7 @@ Nothing is sent anywhere. Comments stay in your browser, and the only output is 
 
 ## Install
 
-1. On GitHub, click **Code**, then **Download ZIP**, and unzip it somewhere it can stay. The browser runs the extension from that folder.
+1. Download `ui-tagger-....zip` from the [latest release](https://github.com/ai-dev-tools-productivity/ui-tagger/releases/latest) and unzip it somewhere it can stay. The browser runs the extension from that folder.
 2. Open `chrome://extensions` (in Edge, `edge://extensions`).
 3. Turn on **Developer mode**.
 4. Click **Load unpacked** and pick the folder that has `manifest.json` in it.
@@ -59,12 +59,15 @@ For each UI comment, Claude gets the page address, a selector, the element's tex
 - After updating the extension, click its icon again on pages that were open.
 - Browser pages and the extension store don't allow extensions.
 
+What changed in each version is in the [changelog](CHANGELOG.md).
+
 ## Develop
 
 No build step. After editing, click the reload arrow on `chrome://extensions`, then reload the page.
 
 - `node --test test/core.test.js` tests the logic.
 - `node test/run.js [screenshot folder]` runs the real extension in a hidden browser with a throwaway profile. Set `PART` to 1, 2 or 3 to run a third of it. It uses Chrome if installed, otherwise Edge. Set `BROWSER_PATH` to pick another browser.
+- To publish a version: set it in `manifest.json`, describe it in `CHANGELOG.md`, commit, then push a tag such as `v1.2.0`. GitHub creates the release with those notes and a `.zip`.
 
 ## License
 
