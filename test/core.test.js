@@ -50,6 +50,21 @@ test("the prompt groups by page, skips done comments and keeps numbers", () => {
   assert.equal(core.buildPrompt([make({ done: true })]), "");
 });
 
+test("content comments get their own instructions, and both kinds can be copied together", () => {
+  const text = make({
+    n: 2, mode: "content", kind: "Shorten", note: "Too long",
+    el: { selector: "p", tag: "p", section: "Guide > Setup", text: "one two", quote: "one\ntwo", passage: "zero one\ntwo three" },
+  });
+  const only = core.buildPrompt([text]);
+  assert.match(only, /not the code/);
+  assert.ok(!only.includes("source code"));
+  assert.match(only, /### 2\. Shorten\nToo long\n\nSection: Guide > Setup\n\nText to change:\n\n> one\n> two\n\nIt is part of this passage:\n\n> zero one\n> two three/);
+  assert.match(core.buildPrompt([{ ...text, el: { ...text.el, which: [1, 2] } }]), /appears there 2 times; this is about number 1\):/);
+  const both = core.buildPrompt([text, make()]);
+  assert.ok(both.indexOf("# Part 1: UI") < both.indexOf("source code") && both.indexOf("source code") < both.indexOf("# Part 2: Content"));
+  assert.match(core.buildPrompt([{ ...text, el: null }]), /Applies to: the whole page/);
+});
+
 test("backticks in the page can't break the formatting", () => {
   assert.equal(core.code("a`b"), "`` a`b ``");
   assert.equal(core.code("ab"), "`ab`");

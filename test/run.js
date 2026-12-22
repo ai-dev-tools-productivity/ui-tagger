@@ -14,14 +14,14 @@ const BROWSER = [
   "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
 ].find((p) => p && fs.existsSync(p));
-const only = Number(process.env.PART); // 1 or 2 runs just that part
+const only = Number(process.env.PART); // 1, 2 or 3 runs just that part
 const shots = process.argv[2];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 let passed = 0;
 let failed = 0;
 
-// Two parts, each in a browser of its own. One after the other: two at once slow each other down.
+// Three parts, each in a browser of its own. One after the other: several at once slow each other down.
 async function main(part) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ui-tagger-"));
   // The toolbar icon can't be clicked from here, so this copy may run on the test server without it.
@@ -156,7 +156,7 @@ async function main(part) {
       await sleep(200);
     };
     const enter = (extra) => key("Enter", 13, { text: "\r", ...extra });
-    const saved = async () => Object.values(JSON.parse(await inWorker("chrome.storage.local.get(null).then(JSON.stringify)"))).sort((a, b) => a.n - b.n);
+    const saved = async () => Object.values(JSON.parse(await inWorker("chrome.storage.local.get(null).then(JSON.stringify)"))).filter((c) => c.n).sort((a, b) => a.n - b.n);
     const shot = async (name) => {
       if (!shots) return;
       const { data } = await send("Page.captureScreenshot", {}, tab);
@@ -340,6 +340,205 @@ async function main(part) {
       assert.equal((await saved()).length, 0);
     });
 
+    } else if (part === 3) {
+    // Drags over the words between two offsets of a text node.
+    const dragOver = async (node, from, to, endNode = node, over) => {
+      const [x1, x2, y1, y2] = await inPage(`(() => { const r = document.createRange(); r.setStart(${node}, ${from}); r.setEnd(${node}, ${from} + 1); const a = r.getBoundingClientRect(); r.setStart(${endNode}, ${to} - 1); r.setEnd(${endNode}, ${to}); const b = r.getBoundingClientRect(); return [a.left + 1, b.right + 1, a.top + a.height / 2, b.top + b.height / 2]; })()`);
+      const mouse = (type, x, buttons, y = y1) => send("Input.dispatchMouseEvent", { type, x, y, button: "left", buttons, clickCount: 1 }, tab);
+      await mouse("mousePressed", x1, 1);
+      await mouse("mouseMoved", (x1 + x2) / 2, 1);
+      await mouse("mouseMoved", x2, 1, y2);
+      if (over) await mouse("mouseMoved", over[0], 1, over[1]);
+      await mouse("mouseReleased", over ? over[0] : x2, 0, over ? over[1] : y2);
+      await sleep(200);
+    };
+    const para = "document.querySelector('#para')";
+
+    await check("selecting words comments on exactly those, with their section and passage", async () => {
+      await clickExt(button("mode", "Content"));
+      await inPage("log.length = 0");
+      await dragOver(`${para}.firstChild`, 0, 7);
+      assert.equal(await inExt("$('.editor .what .hint').textContent"), "Install");
+      await until("$$('.mark').length > 0");
+      await type("say Set up");
+      await shot("4-content");
+      await enter();
+      const [c] = await saved();
+      assert.deepEqual([c.mode, c.kind, c.el.quote, c.el.section, c.el.selector], ["content", "Rewrite", "Install", "Guide > Setup", "#para"]);
+      assert.equal(c.el.passage, "Install the app first. Then open the app and read the notes twice.");
+      assert.deepEqual(await inPage("log"), []);
+    });
+
+    await check("a repeated word says which one is meant", async () => {
+      await dragOver(`${para}.childNodes[2]`, 22, 25);
+      await type("the program");
+      await enter();
+      const c = (await saved())[1];
+      assert.equal(c.el.quote, "app");
+      assert.deepEqual(c.el.which, [2, 2]);
+    });
+
+    await check("clicking takes the whole paragraph, and a link in it isn't followed", async () => {
+      await clickPage("#para a");
+      await clickExt(button("kind", "Shorten"));
+      await type("one sentence");
+      await enter();
+      const c = (await saved())[2];
+      assert.deepEqual([c.kind, c.el.passage, c.el.tag], ["Shorten", undefined, "p"]);
+      assert.match(c.el.quote, /^Install.*twice\.$/);
+      assert.ok((await inPage("location.pathname")).endsWith("/shop"));
+    });
+
+    const lastOne = async () => (await saved()).at(-1).el;
+    const undo = async () => {
+      const id = (await saved()).at(-1).id;
+      await inWorker(`chrome.storage.local.remove("comment:${id}")`);
+      await sleep(150);
+    };
+
+    await check("a drag can start on a link, cross paragraphs and end over the panel", async () => {
+      await dragOver("document.querySelector('#para a').firstChild", 0, 8);
+      await type("a");
+      await enter();
+      assert.equal((await lastOne()).quote, "read the");
+      await undo();
+      const panel = await inExt(`(${mid})($('.panel header b'))`);
+      for (const over of [undefined, panel]) {
+        await dragOver(`${para}.lastChild`, 1, 5, "document.querySelector('#second').firstChild", over);
+        await type("b");
+        await enter();
+        const el = await lastOne();
+        assert.deepEqual([el.quote.replace(/\s+/g, " "), el.selector, el.section], ["twice. A map", "#para", "Guide > Setup"]);
+        assert.match(el.passage, /^Install[^]*twice\.\s+A map of the office\.$/);
+        await undo();
+      }
+    });
+
+    await check("double click takes a word, and locked text, pictures and empty cells work", async () => {
+      const [x, y] = await inPage("(() => { const r = document.createRange(); r.setStart(document.querySelector('#second').firstChild, 2); r.setEnd(document.querySelector('#second').firstChild, 5); const b = r.getBoundingClientRect(); return [b.left + b.width / 2, b.top + b.height / 2]; })()");
+      for (const clickCount of [1, 2]) for (const t of ["mousePressed", "mouseReleased"]) await send("Input.dispatchMouseEvent", { type: t, x, y, button: "left", clickCount }, tab);
+      await type("c");
+      await enter();
+      assert.equal((await lastOne()).quote, "map");
+      await undo();
+      await dragOver("document.querySelector('#pic').firstChild", 0, 6);
+      await type("d");
+      await enter();
+      assert.equal((await lastOne()).quote, "Locked");
+      await undo();
+      await clickPage("#img");
+      await type("e");
+      await enter();
+      assert.equal((await lastOne()).quote, "[picture: Team photo]");
+      await undo();
+      await inPage("document.querySelector('#cell').style.padding = '8px'");
+      await clickPage("#cell");
+      await type("f");
+      await enter();
+      assert.deepEqual([(await lastOne()).tag, (await lastOne()).quote], ["td", "[empty]"]);
+      await undo();
+    });
+
+    await check("selecting in an editor leaves its text and cursor alone", async () => {
+      await dragOver("document.querySelector('#ce').firstChild", 0, 5);
+      await key("Escape", 27);
+      const blank = { type: "mousePressed", x: 40, y: 640, button: "left", buttons: 1, clickCount: 1 };
+      await send("Input.dispatchMouseEvent", blank, tab);
+      await send("Input.dispatchMouseEvent", { ...blank, type: "mouseMoved", x: 80 }, tab);
+      await send("Input.dispatchMouseEvent", { ...blank, type: "mouseReleased", x: 80, buttons: 0 }, tab);
+      await type("ZZ");
+      await sleep(100);
+      assert.equal(await inPage("document.querySelector('#ce').textContent"), "TYPEDSECRET");
+    });
+
+    await check("a line at the window's edge can be selected without scrolling", async () => {
+      const top = await inPage(`(() => { scrollTo(0, ${para}.getBoundingClientRect().top + scrollY - 4); return scrollY; })()`);
+      await sleep(200);
+      await dragOver(`${para}.firstChild`, 0, 7);
+      assert.equal(await inExt("$('.editor .what .hint').textContent"), "Install");
+      assert.equal(await inPage("scrollY"), top);
+      await key("Escape", 27);
+      await inPage("scrollTo(0, 0)");
+      await sleep(200);
+    });
+
+    await check("letting go over a frame keeps the selection so far", async () => {
+      const over = await inPage(`(${mid})(document.querySelector('#frame'))`);
+      await dragOver("document.querySelector('#redraw').firstChild", 0, 4, undefined, over);
+      assert.equal(await inExt("$('.editor .what .hint').textContent"), "Redr");
+      await key("Escape", 27);
+    });
+
+    await check("Wider on two paragraphs keeps both", async () => {
+      await dragOver(`${para}.lastChild`, 1, 5, "document.querySelector('#second').firstChild");
+      await clickExt(button("wider"));
+      await type("g");
+      await enter();
+      assert.match((await lastOne()).quote, /twice\.[^]*A map of the office/);
+      await undo();
+    });
+
+    await check("a comment on a common word stays with its own paragraph", async () => {
+      const first = "document.querySelector('#doc > p')";
+      await dragOver(`${first}.firstChild`, 8, 12);
+      await type("h");
+      await enter();
+      await inPage(`(() => { const p = ${first}; const copy = p.cloneNode(true); p.replaceWith(copy); copy.id = "moved"; copy.insertAdjacentHTML("beforebegin", "<p>Not here.</p>"); })()`);
+      await sleep(3500);
+      const gap = (await inExt("$$('.pin').at(-1).getBoundingClientRect().top")) - (await inPage("document.querySelector('#moved').getBoundingClientRect().top"));
+      assert.ok(Math.abs(gap) < 6, "off by " + gap);
+      await inPage("document.querySelector('#moved').previousElementSibling.remove()");
+      await undo();
+    });
+
+    await check("Wider goes from the words to the paragraph, and Narrower back", async () => {
+      await dragOver(`${para}.firstChild`, 0, 7);
+      await clickExt(button("wider"));
+      assert.match(await inExt("$('.editor .what .hint').textContent"), /^Install the app/);
+      await clickExt(button("narrower"));
+      assert.equal(await inExt("$('.editor .what .hint').textContent"), "Install");
+      await key("Escape", 27);
+    });
+
+    await check("clicking empty page background does nothing", async () => {
+      await press(500, 650);
+      assert.equal(await inExt("$('.editor').checkVisibility()"), false);
+    });
+
+    await check("text in form fields is refused", async () => {
+      await clickPage("[name=email]");
+      assert.equal(await inExt("$('.editor').checkVisibility()"), false);
+      assert.match(await inExt("$('.toast').textContent"), /form fields/);
+    });
+
+    await check("the mode is remembered, moved text is found again, and reworded text is reported", async () => {
+      await clickPage("#item");
+      await type("item note");
+      await enter();
+      await send("Page.reload", {}, tab);
+      await sleep(300);
+      await until("$('li') && document.readyState === 'complete'");
+      await until(`${button("pick", "Select text")}`);
+      assert.ok(!(await inExt("$$('li small')[0].textContent")).includes("isn't on"));
+      await inPage("(() => { document.querySelector('#second').textContent = 'Install steps are elsewhere.'; const i = document.querySelector('#item'); i.removeAttribute('id'); i.parentNode.append(i); document.querySelector('#para').textContent = 'All new words.'; })()");
+      await sleep(3600);
+      const lines = await inExt("$$('li small').map((s) => s.textContent)");
+      assert.match(lines[0], /isn't on the page now/);
+      assert.equal(lines[3], "Rewrite · Item one");
+    });
+
+    await check("UI and content comments are copied as two parts", async () => {
+      await clickExt(button("mode", "UI"));
+      await clickExt(button("pick"));
+      await clickPage("#buy");
+      await type("green");
+      await enter();
+      await send("Browser.grantPermissions", { origin: base, permissions: ["clipboardReadWrite"] });
+      await clickExt(button("copy"));
+      const text = (await inPage("navigator.clipboard.readText()")).replace(/\r/g, "");
+      assert.match(text, /# Part 1: UI[^]*### 5\. Change[^]*# Part 2: Content[^]*### 1\. Rewrite\nsay Set up/);
+      if (shots) fs.writeFileSync(path.join(shots, "prompt-content.md"), text);
+    });
     } else {
     const notes = async () => (await saved()).map((c) => `${c.n}:${c.note}${c.done ? "[done]" : ""}`);
     const pickAndType = async (sel, text) => { await clickPage(sel); await type(text); };
@@ -477,7 +676,7 @@ async function main(part) {
 }
 
 (async () => {
-  for (const part of only ? [only] : [1, 2]) {
+  for (const part of only ? [only] : [1, 2, 3]) {
     await main(part).catch((e) => {
       failed++;
       console.error(e);

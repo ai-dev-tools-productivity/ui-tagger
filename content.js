@@ -11,6 +11,7 @@
 
   const core = globalThis.uiTaggerCore;
   const PREFIX = "comment:";
+  const MODE = "mode:"; // the last used mode of each site
 
   const CSS = `
     :host { all: initial; color-scheme: dark; }
@@ -19,6 +20,7 @@
     .box, .pin, .panel, .editor, .toast { position: fixed; pointer-events: auto; }
     .shield { position: fixed; pointer-events: auto; }
     .box { pointer-events: none; border: 2px solid #3d63ff; background: #3d63ff22; border-radius: 3px; }
+    .mark { position: fixed; pointer-events: none; background: #ffb30055; border-bottom: 2px solid #ffb300; }
     .box.fixed { border-color: #ffb300; background: #ffb30022; }
     .box span { position: absolute; left: -2px; bottom: 100%; margin-bottom: 2px; padding: 1px 6px; background: #1d2333; color: #fff; border-radius: 4px; font-size: 11px; white-space: nowrap; }
     .box.low span { bottom: auto; top: 2px; left: 2px; }
@@ -68,10 +70,14 @@
   let host, root, ui, timer, frame;
   let isOpen = false;
   let picking = false;
+  let mode = "ui"; // "ui" picks elements, "content" picks text
+  let press = null; // the selection being made in Content mode: { x, y, from, range, moved, times }
+  let lastPress = { at: 0 };
+  let lastSearch = 0;
   let collapsed = false;
   let scope = "page";
   let comments = []; // every comment on this site
-  let editing = null; // { comment? , el, narrower[], kind, page, url, title }
+  let editing = null; // { comment?, mode, el, sel?, desc, narrower[], kind, page, url, title }
   let hovered = null;
   let downOnHost = false;
   let drag = null;
@@ -205,6 +211,212 @@
     return `${el.localName}  ${Math.round(r.width)}×${Math.round(r.height)}`;
   };
 
+  // ---------- picking text ----------
+
+  const FIELD = /^(input|textarea|select|option)$/;
+  const PICTURE = /^(img|picture|svg|video|canvas)$/;
+  const bare = (text) => text.replace(/[\s\u200b\ufeff]+/g, "").toLowerCase();
+
+  // The paragraph, list item, cell or heading around a node.
+  function blockOf(node) {
+    let el = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+    if (el?.closest("svg")) el = el.closest("svg");
+    if (el && PICTURE.test(el.localName)) return el;
+    while (el && parentOf(el) && !/^t[dh]$/.test(el.localName) && (/^(inline|contents|ruby)/.test(getComputedStyle(el).display) || !bare(el.textContent))) el = parentOf(el);
+    return el;
+  }
+
+  // The headings above an element, like "Setup > Install". Menus and side bars don't count.
+  function sectionOf(el) {
+    const ASIDE = "nav, aside, footer, [role=navigation], [role=complementary]";
+    const path = [];
+    for (const head of document.querySelectorAll("h1, h2, h3, h4, h5, h6")) {
+      if (!(head.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING) || head.contains(el)) continue;
+      const aside = head.closest(ASIDE);
+      if (aside && !aside.contains(el)) continue;
+      const level = Number(head.localName[1]);
+      const text = core.squash(head.innerText ?? head.textContent, 100);
+      if (!text) continue;
+      while (path.length && path.at(-1).level >= level) path.pop();
+      path.push({ level, text });
+    }
+    return path.map((p) => p.text).join(" > ");
+  }
+
+  const cut = (text, max) => (text.length > max ? text.slice(0, max) + "… (cut)" : text);
+
+  // The text of a range as it looks on the page, with its line breaks. Only a selection can tell.
+  function textOf(range) {
+    const chosen = getSelection();
+    chosen.removeAllRanges();
+    chosen.addRange(range);
+    const text = chosen.toString();
+    chosen.removeAllRanges();
+    return (text.trim() ? text : range.toString()).replace(/^\s*\n|\s+$/g, "").replace(/\r/g, "");
+  }
+
+  function rangeOver(first, last) {
+    const range = document.createRange();
+    range.setStart(first, 0);
+    range.setEnd(last, last.childNodes.length);
+    return range;
+  }
+
+  // The passage around the selected words, and which one is meant if they appear in it more than once.
+  function around(sel, el) {
+    const all = rangeOver(el, sel.last);
+    const passage = textOf(all);
+    if (bare(passage) === bare(sel.text)) return {};
+    all.setEnd(sel.range.startContainer, sel.range.startOffset);
+    const near = all.collapsed ? 0 : textOf(all).length;
+    let at = -1;
+    for (let i = passage.indexOf(sel.text); i >= 0; i = passage.indexOf(sel.text, i + 1)) {
+      if (at < 0 || Math.abs(i - near) < Math.abs(at - near)) at = i;
+    }
+    if (at < 0) return { passage: cut(passage, 2000) };
+    const from = at > 1000 ? at - 800 : 0;
+    const end = at + sel.text.length;
+    const to = passage.length - end > 1000 ? end + 800 : passage.length;
+    const part = passage.slice(from, to);
+    const out = { passage: (from ? "… " : "") + part + (to < passage.length ? " …" : "") };
+    const starts = [];
+    for (let i = part.indexOf(sel.text); i >= 0; i = part.indexOf(sel.text, i + sel.text.length)) starts.push(i);
+    if (starts.length > 1) out.which = [starts.filter((i) => i <= at - from).length, starts.length];
+    // Repeating a very long text just to add a few words helps nobody.
+    return sel.text.length > 4000 ? {} : out;
+  }
+
+  // sel is the selected part, starting in el, or nothing for all of el.
+  function describeText(el, sel) {
+    const own = { selector: selectorFor(el), tag: el.localName, section: sectionOf(el) };
+    if (PICTURE.test(el.localName)) {
+      const name = el.getAttribute("alt") || el.getAttribute("aria-label") || (el.currentSrc || "").split(/[?#]/)[0].split("/").pop().slice(0, 80);
+      const text = `[picture${name ? ": " + name : ""}]`;
+      return { ...own, text, quote: text };
+    }
+    const text = sel ? sel.text : (el.innerText ?? el.textContent).trim();
+    if (!text) return { ...own, text: "[empty]", quote: "[empty]", passage: el.parentElement?.innerText.trim() };
+    const out = { ...own, text: core.squash(text, 100), quote: cut(text, 20000), ...(sel ? around(sel, el) : {}) };
+    // How to recognise it later: the words, and the start of the block they are in.
+    const words = bare(sel ? sel.head : text).slice(0, 6000);
+    if (words && bare(el.textContent).includes(words)) Object.assign(out, { probe: words, home: bare(el.textContent).slice(0, 6000) });
+    return out;
+  }
+
+  // ---------- selecting ----------
+  // Done here and not by the browser, which would drag links instead, move the cursor in
+  // editors, and refuse text that a page marks as not selectable.
+
+  function caretAt(x, y) {
+    const at = document.caretRangeFromPoint(Math.max(0, Math.min(x, innerWidth - 1)), Math.max(0, Math.min(y, innerHeight - 1)));
+    return at && at.startContainer !== host && !host.contains(at.startContainer) ? at : null;
+  }
+
+  function stretch(x, y) {
+    const to = caretAt(x, y);
+    // Over an embedded frame the browser would answer with the end of the page.
+    if (!to || !press.from || /^(iframe|embed|object)$/.test(elementAt(x, y)?.localName)) return;
+    const { startContainer: a, startOffset: i } = press.from;
+    const range = document.createRange();
+    range.setStart(a, i);
+    range.setEnd(to.startContainer, to.startOffset);
+    if (range.collapsed) {
+      range.setStart(to.startContainer, to.startOffset);
+      range.setEnd(a, i);
+    }
+    press.range = range;
+  }
+
+  function wordAt(x, y) {
+    const at = caretAt(x, y);
+    if (at?.startContainer.nodeType !== Node.TEXT_NODE) return null;
+    const { data } = at.startContainer;
+    const part = (i) => /[\p{L}\p{M}\p{N}_'’-]/u.test(data[i] || "");
+    let from = at.startOffset;
+    let to = from;
+    while (part(from - 1)) from--;
+    while (part(to)) to++;
+    at.setStart(at.startContainer, from);
+    at.setEnd(at.startContainer, to);
+    return at;
+  }
+
+  // Trims a range to the text in it, and finds the blocks where that starts and ends.
+  function pickRange(range) {
+    if (!range || range.collapsed) return null;
+    const top = range.commonAncestorContainer;
+    const nodes = [];
+    const walk = document.createTreeWalker(top, NodeFilter.SHOW_TEXT);
+    for (let n = top.nodeType === Node.TEXT_NODE ? top : walk.nextNode(); n; n = walk.nextNode()) {
+      if (!range.intersectsNode(n)) continue;
+      const from = n === range.startContainer ? range.startOffset : 0;
+      const to = n === range.endContainer ? range.endOffset : n.length;
+      if (bare(n.data.slice(from, to)) && n.parentElement?.checkVisibility()) nodes.push({ n, from, to });
+      if (n === top) break;
+    }
+    if (!nodes.length) return null;
+    const [first, end] = [nodes[0], nodes.at(-1)];
+    range.setStart(first.n, first.from);
+    range.setEnd(end.n, end.to);
+    const el = blockOf(first.n);
+    const raw = textOf(range);
+    const text = el?.closest("pre") ? raw : raw.trim(); // code keeps its first indent
+    if (!text || !el) return null;
+    const last = el.contains(end.n) ? el : blockOf(end.n);
+    const head = nodes.filter(({ n }) => el.contains(n)).map(({ n, from, to }) => n.data.slice(from, to)).join("");
+    return { el, sel: { text, range, last, head } };
+  }
+
+  function takeText({ x, y, moved, times, range }) {
+    if (!isOpen || !picking || mode !== "content") return;
+    const chosen = moved ? pickRange(range) : times === 2 ? pickRange(wordAt(x, y)) : null;
+    if (chosen) return edit(chosen);
+    if (moved) return toast("No text was selected. Click to take the whole paragraph.");
+    const at = elementAt(x, y);
+    if (!at) return;
+    if (/^(iframe|embed|object)$/.test(at.localName)) return toast("UI Tagger can't read text inside an embedded frame.");
+    const el = blockOf(at);
+    if (el && el !== document.body && el !== document.documentElement) edit({ el });
+    else toast("Click on some text, or drag over the words to change.");
+  }
+
+  // Scrolls while text is being selected near the top or bottom edge.
+  function scrollEdge() {
+    if (!press?.range) return;
+    // Only when the mouse was moved towards the edge, not for a line that happens to be there.
+    const { y, y0 } = press;
+    const by = y < 24 && (y <= 0 || y < y0 - 24) ? -14 : y > innerHeight - 24 && (y >= innerHeight - 1 || y > y0 + 24) ? 14 : 0;
+    if (!by) return;
+    let box = press.from.startContainer.parentElement;
+    while (box && !(box.scrollHeight > box.clientHeight + 1 && /auto|scroll/.test(getComputedStyle(box).overflowY))) box = box.parentElement;
+    (box || document.scrollingElement).scrollBy({ top: by, behavior: "instant" });
+    stretch(press.x, press.y);
+  }
+
+  const holds = (c, el) => bare(el.textContent).includes(c.el.probe);
+
+  // The element of a saved comment. If its block moved, it is searched for; if the text was
+  // reworded, it is gone. A few words alone are too easy to find in the wrong place.
+  function locate(c, search) {
+    const el = find(c.el.selector);
+    if (!c.el.probe) return el;
+    if (el && bare(el.textContent).slice(0, 6000) === c.el.home) return el;
+    const all = search();
+    if (!all) return undefined; // too soon to search again
+    const same = all.find((b) => b.text.slice(0, 6000) === c.el.home);
+    if (same) return same.el;
+    if (el && holds(c, el)) return el;
+    return (c.el.probe.length >= 25 && all.find((b) => b.text.includes(c.el.probe))?.el) || null;
+  }
+
+  const readBlocks = () =>
+    [...document.querySelectorAll("p, li, td, th, h1, h2, h3, h4, h5, h6, blockquote, pre, dt, dd, figcaption, caption")]
+      .map((el) => ({ el, text: bare(el.textContent) }))
+      .sort((a, b) => a.text.length - b.text.length);
+
+  const KIND_OF_BLOCK = { p: "Paragraph", li: "List item", td: "Table cell", th: "Table cell", tr: "Table row", table: "Table", ul: "List", ol: "List", pre: "Code", blockquote: "Quote", img: "Picture", svg: "Picture" };
+  const textLabel = (el) => KIND_OF_BLOCK[el.localName] || (/^h[1-6]$/.test(el.localName) ? "Heading" : "Text");
+
   function elementAt(x, y) {
     let el = document.elementsFromPoint(x, y).find((n) => n !== host);
     while (el?.shadowRoot) {
@@ -273,8 +485,15 @@
       parts.push(
         h(
           "div",
+          { class: "row", role: "radiogroup", "aria-label": "Comment on" },
+          ...[["ui", "UI", "Comment on how the page looks and works"], ["content", "Content", "Comment on the text of the page"]].map(([id, text, title]) =>
+            btn("mode", text, { "data-id": id, role: "radio", "aria-checked": String(mode === id), title })
+          )
+        ),
+        h(
+          "div",
           { class: "row" },
-          btn("pick", picking ? "Stop picking" : "Pick element", { "aria-pressed": String(picking) }),
+          btn("pick", mode === "ui" ? (picking ? "Stop picking" : "Pick element") : picking ? "Stop selecting" : "Select text", { "aria-pressed": String(picking) }),
           btn("whole", "Whole page note")
         ),
         h(
@@ -318,7 +537,7 @@
           )
         );
       } else {
-        parts.push(h("div", { class: "empty" }, "No comments yet. Click Pick element, then click whatever should change."));
+        parts.push(h("div", { class: "empty" }, mode === "ui" ? "No comments yet. Click Pick element, then click whatever should change." : "No comments yet. Click Select text, then drag over the words to change, or click a paragraph to take all of it."));
       }
       parts.push(
         h(
@@ -336,7 +555,7 @@
 
     const here = comments.filter((c) => c.page === page() && c.el);
     ui.pins.replaceChildren(
-      ...here.map((c) => btn("edit", c.done ? "✓" : String(c.n), { class: c.done ? "pin done" : "pin", "data-id": c.id, "aria-label": `Comment ${c.n}`, title: c.note, hidden: true }))
+      ...here.map((c) => btn("edit", c.done ? "✓" : String(c.n), { class: c.done ? "pin done" : "pin", "data-id": c.id, "data-beside": c.mode === "content", "aria-label": `Comment ${c.n}`, title: c.note, hidden: true }))
     );
     keepInside(ui.panel);
   }
@@ -344,23 +563,27 @@
   function where(c) {
     if (c.page !== page()) return c.page.replace(c.site, "") || "/";
     if (!c.el) return "whole page";
-    return found.get(c.id) === null ? `${c.el.tag} (not on the page right now)` : c.el.text || c.el.tag;
+    return found.get(c.id) === null ? (c.mode === "content" ? `${c.el.text} (this text isn't on the page now)` : `${c.el.tag} (not on the page right now)`) : c.el.text || c.el.tag;
   }
 
   function renderEditor() {
-    const { el, comment, kind, narrower } = editing;
-    ui.what.textContent = el ? label(el) : comment?.el ? comment.el.selector : "Whole page";
-    ui.wider.hidden = !el || !parentOf(el);
+    const { el, sel, comment, kind, narrower } = editing;
+    const text = editing.mode === "content";
+    const about = editing.desc || comment?.el;
+    ui.what.textContent = !about ? "Whole page" : text ? about.text : el ? label(el) : about.selector;
+    ui.wider.hidden = !el || (!sel && !parentOf(el)) || (text && Boolean(comment));
     ui.narrower.hidden = !narrower.length;
     ui.kinds.replaceChildren(
-      ...core.KINDS.map((k) => h("button", { type: "button", role: "radio", "data-act": "kind", "data-id": k, "aria-checked": String(k === kind) }, k))
+      ...(text ? core.TEXT_KINDS : core.KINDS).map((k) => h("button", { type: "button", role: "radio", "data-act": "kind", "data-id": k, "aria-checked": String(k === kind) }, k))
     );
     ui.save.textContent = comment ? "Save" : "Add";
   }
 
   function placeEditor() {
     const box = ui.editor.getBoundingClientRect();
-    const r = editing.el?.getBoundingClientRect();
+    // Below the whole paragraph, so it can still be read, unless that is far from the words.
+    let r = editing.el?.getBoundingClientRect();
+    if (editing.sel && r.height > 240) r = editing.sel.range.getBoundingClientRect();
     let left = (innerWidth - box.width) / 2;
     let top = (innerHeight - box.height) / 3;
     if (r) {
@@ -379,29 +602,54 @@
     box.style.top = Math.max(0, Math.min(r.top, innerHeight - 44)) + "px";
   }
 
+  // One strip per line of the selected text.
+  function drawMarks() {
+    const rects = [...((press ? press.range : editing?.sel?.range)?.getClientRects() || [])].slice(0, 400);
+    while (ui.marks.children.length > rects.length) ui.marks.lastChild.remove();
+    while (ui.marks.children.length < rects.length) ui.marks.append(h("div", { class: "mark" }));
+    rects.forEach((r, i) => Object.assign(ui.marks.children[i].style, { left: r.left + "px", top: r.top + "px", width: r.width + "px", height: r.height + "px" }));
+  }
+
   function drawBox() {
-    const el = editing ? editing.el : picking ? hovered : null;
+    const el = editing ? (editing.sel ? null : editing.el) : picking && !press ? hovered : null;
     ui.box.hidden = !el?.isConnected;
     if (ui.box.hidden) return;
     const r = el.getBoundingClientRect();
     ui.box.className = "box" + (editing ? " fixed" : "") + (r.top < 24 ? " low" : "");
     Object.assign(ui.box.style, { left: r.left + "px", top: r.top + "px", width: r.width + "px", height: r.height + "px" });
-    ui.boxLabel.textContent = label(el);
+    ui.boxLabel.textContent = (editing?.mode || mode) === "content" ? textLabel(el) : label(el);
   }
 
   function drawPins() {
-    const stacked = new Map();
+    const taken = [];
     for (const pin of ui.pins.children) {
       const el = found.get(pin.dataset.id);
       const r = el?.isConnected ? el.getBoundingClientRect() : null;
       pin.hidden = !r || !(r.width || r.height);
       if (pin.hidden) continue;
-      const nth = stacked.get(el) || 0;
-      stacked.set(el, nth + 1);
-      // Stay readable when the element touches the edge, but leave the screen with it.
-      const gone = r.bottom < 0 || r.right < 0 || r.top > innerHeight || r.left > innerWidth;
-      pin.style.left = (gone ? r.left : Math.max(2, Math.min(r.left - 10 + nth * 26, innerWidth - 28))) + "px";
-      pin.style.top = (gone ? r.top - 40 : Math.max(2, r.top - 12)) + "px";
+      // Leave the screen with the element.
+      if (r.bottom < 0 || r.right < 0 || r.top > innerHeight || r.left > innerWidth) {
+        pin.style.left = r.left + "px";
+        pin.style.top = r.top - 40 + "px";
+        continue;
+      }
+      // In the margin beside text, so its first words can still be selected. On the corner of
+      // anything else, and where there is no margin.
+      const beside = "beside" in pin.dataset && r.left > 34 && !el.closest("td, th");
+      const step = beside ? -26 : 26;
+      const start = Math.max(2, Math.min(beside ? r.left - 30 : r.left - 10, innerWidth - 28));
+      let x = start;
+      let y = Math.max(2, r.top - (beside ? 2 : "beside" in pin.dataset ? 18 : 12));
+      while (taken.some((t) => Math.abs(t.x - x) < 25 && Math.abs(t.y - y) < 23)) {
+        x += step;
+        if (x < 2 || x > innerWidth - 28) {
+          x = start;
+          y += 24;
+        }
+      }
+      taken.push({ x, y });
+      pin.style.left = x + "px";
+      pin.style.top = y + "px";
     }
   }
 
@@ -416,8 +664,10 @@
   }
 
   function draw() {
+    scrollEdge();
     drawShields();
     drawBox();
+    drawMarks();
     drawPins();
     frame = requestAnimationFrame(draw);
   }
@@ -431,16 +681,28 @@
       href = location.href;
       if (before !== page()) {
         found.clear();
+        lastSearch = 0;
         hovered = null;
         render();
       }
     }
     let changed = false;
+    // Reading the whole page is slow on long ones, so only now and then.
+    let blocks = null;
+    const maySearch = Date.now() - lastSearch > 3000;
+    const search = () => {
+      if (!blocks && maySearch) {
+        blocks = readBlocks();
+        lastSearch = Date.now();
+      }
+      return blocks;
+    };
     for (const c of comments) {
       if (c.page !== page() || !c.el) continue;
       const was = found.get(c.id);
-      if (was?.isConnected) continue;
-      const now = find(c.el.selector);
+      if (was?.isConnected && (!c.el.probe || holds(c, was))) continue;
+      const now = locate(c, search);
+      if (now === undefined) continue;
       found.set(c.id, now);
       if (was === undefined || Boolean(was) !== Boolean(now)) changed = true;
     }
@@ -499,9 +761,10 @@
   function edit(target) {
     if (dirty()) commit(); // only Cancel, Esc and Delete throw a draft away
     if (target.comment) target.comment = comments.find((c) => c.id === target.comment.id) || target.comment;
-    editing = { narrower: [], kind: core.KINDS[0], page: page(), url: core.cleanUrl(location.href), title: document.title, ...target };
+    const as = target.comment ? target.comment.mode || "ui" : mode;
+    editing = { mode: as, narrower: [], kind: (as === "content" ? core.TEXT_KINDS : core.KINDS)[0], page: page(), url: core.cleanUrl(location.href), title: document.title, ...target };
     // Described now, because the page may redraw the element while the comment is typed.
-    if (target.el && !target.comment) editing.desc = describe(target.el);
+    if (target.el && !target.comment) editing.desc = as === "content" ? describeText(target.el, target.sel) : describe(target.el);
     ui.text.value = target.comment?.note || "";
     ui.editor.hidden = false;
     renderEditor();
@@ -542,6 +805,7 @@
         title: old?.title || where.title,
         created: Date.now(),
         done: false,
+        mode: editing.mode,
         viewport: [innerWidth, innerHeight],
         el: old?.el || null,
       }),
@@ -565,12 +829,16 @@
   }
 
   function resize(wider) {
-    const next = wider ? parentOf(editing.el) : editing.narrower.pop();
-    if (!next) return;
-    if (wider) editing.narrower.push(editing.el);
-    editing.el = next;
+    const { el, sel } = editing;
+    // The first step from selected words is all of their paragraph, or what holds all of their paragraphs.
+    const whole = sel && (sel.last === el ? el : blockOf(sel.range.commonAncestorContainer));
+    const next = wider ? { el: whole || parentOf(el) } : editing.narrower.pop();
+    if (!next?.el) return;
+    if (wider) editing.narrower.push({ el, sel });
+    editing.el = next.el;
+    editing.sel = next.sel;
     editing.moved = true;
-    editing.desc = describe(next);
+    editing.desc = editing.mode === "content" ? describeText(next.el, next.sel) : describe(next.el);
     renderEditor();
     ui.text.focus({ preventScroll: true });
   }
@@ -606,6 +874,13 @@
       case "close": return close();
       case "collapse": collapsed = !collapsed; return render();
       case "pick": picking = !picking; hovered = null; tick(); return render();
+      case "mode":
+        if (dirty()) commit();
+        closeEditor();
+        mode = id;
+        hovered = press = null;
+        chrome.storage.local.set({ [MODE + site()]: mode }).catch(() => {});
+        return render();
       case "scope": scope = id; return render();
       case "whole": return edit({ el: null });
       case "wider": return resize(true);
@@ -650,6 +925,12 @@
 
   const onOurs = (e) => e.target === host && !root.elementFromPoint(e.clientX, e.clientY)?.classList.contains("shield");
 
+  function finishPress() {
+    const done = press;
+    press = null;
+    takeText(done);
+  }
+
   function onPointer(e) {
     const ours = onOurs(e);
     if (ours) {
@@ -666,19 +947,44 @@
       }
     }
     if (e.type === "pointermove") {
-      if (drag) {
+      if (press && !(e.buttons & 1)) return finishPress(); // let go outside the window
+      if (press) {
+        Object.assign(press, { x: e.clientX, y: e.clientY });
+        press.moved ||= Math.hypot(e.clientX - press.x0, e.clientY - press.y0) > 5;
+        // Over our own panel it stays as it was.
+        if (press.moved && !ours) stretch(e.clientX, e.clientY);
+      } else if (drag) {
         drag.box.style.left = e.clientX - drag.x + "px";
         drag.box.style.top = e.clientY - drag.y + "px";
         keepInside(drag.box);
       } else if (picking) {
-        hovered = ours ? null : elementAt(e.clientX, e.clientY);
+        const at = ours ? null : elementAt(e.clientX, e.clientY);
+        hovered = at && mode === "content" ? blockOf(at) : at;
+        if (mode === "content" && hovered === document.body) hovered = null;
       }
       return; // the page still sees moves, so hover menus keep working
     }
     if (e.type === "pointerup" || e.type === "pointercancel") drag = null;
+    if (press && e.type !== "pointerdown") {
+      swallow(e);
+      if (e.type === "pointerup") finishPress();
+      else press = null;
+      return;
+    }
     if (ours) return;
     if (e.type === "pointerdown") downOnHost = false;
     if (!picking) return;
+    if (mode === "content") {
+      swallow(e);
+      if (e.type !== "pointerdown" || e.button !== 0) return;
+      const at = elementAt(e.clientX, e.clientY);
+      if (at && FIELD.test(at.localName)) return toast("Text in form fields can't be selected.");
+      const [x, y] = [e.clientX, e.clientY];
+      const again = Date.now() - lastPress.at < 500 && Math.hypot(x - lastPress.x, y - lastPress.y) < 5;
+      lastPress = { at: Date.now(), x, y, times: again ? lastPress.times + 1 : 1 };
+      press = { x, y, x0: x, y0: y, from: caretAt(x, y), range: null, moved: false, times: lastPress.times };
+      return;
+    }
     swallow(e);
     // Picked on press, because a disabled button never sends a click.
     if (e.type === "pointerdown" && e.button === 0) {
@@ -753,6 +1059,7 @@
     ui.box = h("div", { class: "box", hidden: true }, (ui.boxLabel = h("span")));
     ui.pins = h("div");
     ui.shields = h("div");
+    ui.marks = h("div");
     ui.panel = h("section", { class: "panel", role: "region", "aria-label": "UI Tagger" });
     Object.assign(ui.panel.style, { right: "16px", bottom: "16px" });
     ui.what = h("span", { class: "hint" });
@@ -778,7 +1085,7 @@
       ui.unsaved,
       h("div", { class: "end" }, h("span", { class: "hint" }), h("button", { type: "button", "data-act": "dismiss" }, "Dismiss"))
     );
-    root.append(ui.shields, ui.box, ui.pins, ui.panel, ui.editor, ui.rescue, ui.toast);
+    root.append(ui.shields, ui.marks, ui.box, ui.pins, ui.panel, ui.editor, ui.rescue, ui.toast);
   }
 
   function open(startPicking = false) {
@@ -794,6 +1101,10 @@
     timer = setInterval(tick, 250);
     draw();
     load();
+    chrome.storage.local.get(MODE + site()).then((saved) => {
+      mode = saved[MODE + site()] || "ui";
+      if (isOpen) render();
+    });
     return true;
   }
 
@@ -807,6 +1118,7 @@
       commit();
     }
     isOpen = picking = false;
+    press = null;
     closeEditor();
     listen("removeEventListener");
     clearInterval(timer);
